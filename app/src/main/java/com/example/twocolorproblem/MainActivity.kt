@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.util.JsonReader
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.Animatable
@@ -623,6 +624,12 @@ fun BlockSelectionScreen(
                 modifier = Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // ★ BackHandler は有効のままにし、中で条件分岐して拡大中のアプリ終了を防ぐ
+                BackHandler(enabled = true) {
+                    if (scale == 1f && offset == Offset.Zero) {
+                        onBackToSelectPuzzle()
+                    }
+                }
                 Row {
                     AppButton(text = stringResource(R.string.back_to_select), onClick = onBackToSelectPuzzle)
                     if (scale != 1f || offset != Offset.Zero) {
@@ -752,6 +759,9 @@ fun PuzzleBlockPlayScreen(
     val answerJsonFile = File(filesDir, "puzzles/$puzzleID/$blockID/answer.json")
     val answerBinaryFile = File(filesDir, "puzzles/$puzzleID/$blockID/answer.bin")
     var puzzleState by remember { mutableStateOf<PuzzleState?>(null) }
+    // ★ 画面の横からのスワイプ（戻るジェスチャー）や端末の戻るボタンをインターセプトする！
+    BackHandler { onBackToSelectBlock(puzzleState) }
+
     LaunchedEffect(filesDir) {
         withContext(Dispatchers.IO) {
             try {
