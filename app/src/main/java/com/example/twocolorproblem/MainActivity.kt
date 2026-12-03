@@ -642,7 +642,13 @@ fun BlockSelectionScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                scale = (scale * zoom).coerceIn(1f, 5f)
+                                offset += pan
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Canvas(
@@ -654,12 +660,6 @@ fun BlockSelectionScreen(
                                 translationX = offset.x,
                                 translationY = offset.y
                             )
-                            .pointerInput(Unit) {
-                                detectTransformGestures { _, pan, zoom, _ ->
-                                    scale = (scale * zoom).coerceIn(1f, 5f)
-                                    offset += pan
-                                }
-                            }
                             .pointerInput(Unit) {
                                 detectTapGestures(
                                     onTap = { tapOffset ->
