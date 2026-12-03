@@ -2,6 +2,7 @@ package com.example.twocolorproblem
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Paint
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.os.Bundle
@@ -64,6 +65,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -96,6 +98,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import androidx.core.graphics.createBitmap
 
 /******************************************************************************
  * Jsonファイルのプロパティを設定する
@@ -494,62 +497,132 @@ fun BlockSelectionScreen(
     onBackToSelectPuzzle: () -> Unit,
     onBlockSelected: (String) -> Unit
 ) {
-    var solvingBytes by remember { mutableStateOf<ByteArray?>(null) }
     var puzzle by remember { mutableStateOf<Puzzle?>(null) }
-    // ★ 1. 拡大率（scale）と移動量（offset）の状態を追加
+    var solvingBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var precomputedBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var cellSizeState by remember { mutableIntStateOf(0) }
+
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .systemBarsPadding() // ★1. ステータスバー（時計・バッテリー）との重なりを防ぐ
-            .padding(16.dp),    // ★3. 画面の上下左右のマージン
-        contentAlignment = Alignment.Center // ★2. 盤面を上下左右中央に配置
+            .systemBarsPadding()
+            .padding(16.dp),
+        contentAlignment = Alignment.TopCenter
     ) {
+        val density = LocalDensity.current
+
+        // 1. ファイル読み込み ＋ バックグラウンドでの Bitmap 事前生成をまとめて実行
         LaunchedEffect(filesDir) {
             withContext(Dispatchers.IO) {
                 val solvingBinaryFile = File(filesDir, "puzzles/$puzzleID/solving.bin")
-                puzzle = makePuzzleCondition(filesDir = filesDir, puzzleID = puzzleID)
-                if (solvingBinaryFile.exists()) {
-                    solvingBytes = solvingBinaryFile.readBytes()
+                val loadedPuzzle = makePuzzleCondition(filesDir = filesDir, puzzleID = puzzleID)
+                val loadedBytes = if (solvingBinaryFile.exists()) solvingBinaryFile.readBytes() else null
+                if (loadedBytes != null) {
+                    // CPU計算・Bitmap作成は Default スレッドでバックグラウンド実行
+                    withContext(Dispatchers.Default) {
+                        val numBX = loadedPuzzle.blockSizeX.size
+                        val numBY = loadedPuzzle.blockSizeY.size
+                        val numX = loadedPuzzle.blockSizeX.sum()
+                        val numY = loadedPuzzle.blockSizeY.sum()
+
+                        val dotWidth = constraints.maxWidth / numX
+                        val dotHeight = (constraints.maxHeight - 80) / numY
+                        val dotSize = minOf(dotWidth, dotHeight)
+
+                        val boardWidthPx = dotSize * numX
+                        val boardHeightPx = dotSize * numY
+
+                        // 裏で Bitmap を作成して drawRect を一気に行う
+                        val offscreenBitmap = createBitmap(boardWidthPx, boardHeightPx)
+                        val androidCanvas = android.graphics.Canvas(offscreenBitmap)
+                        val paint = Paint().apply { style = Paint.Style.FILL }
+
+                        var sY = 0
+                        val flagsSize = numBY * numBX
+                        for (y in 0 until numBY) {
+                            val blockRows = loadedPuzzle.blockSizeY[y]
+                            var sX = 0
+                            for (x in 0 until numBX) {
+                                val blockCols = loadedPuzzle.blockSizeX[x]
+                                val blockIndex = y * numBX + x
+                                val isSolved = loadedBytes.size > blockIndex && loadedBytes[blockIndex] != 0.toByte()
+
+                                if (isSolved) {
+                                    var pos = flagsSize
+                                    for (bY in 0 until y) {
+                                        val bySize = loadedPuzzle.blockSizeY[bY]
+                                        for (bX in 0 until numBX) {
+                                            pos += bySize * loadedPuzzle.blockSizeX[bX]
+                                        }
+                                    }
+                                    for (bX in 0 until x) {
+                                        pos += blockRows * loadedPuzzle.blockSizeX[bX]
+                                    }
+                                    for (r in 0 until blockRows) {
+                                        for (c in 0 until blockCols) {
+                                            val dotVal = loadedBytes[pos + r * blockCols + c].toInt()
+                                            paint.color = if (dotVal == -1) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                                            val left = (sX + c) * dotSize.toFloat()
+                                            val top = (sY + r) * dotSize.toFloat()
+                                            androidCanvas.drawRect(left, top, left + dotSize, top + dotSize, paint)
+                                        }
+                                    }
+                                } else {
+                                    val startX = (sX * dotSize).toFloat()
+                                    val startY = (sY * dotSize).toFloat()
+                                    val blockW = blockCols * dotSize.toFloat()
+                                    val blockH = blockRows * dotSize.toFloat()
+
+                                    paint.color = android.graphics.Color.LTGRAY
+                                    paint.style = Paint.Style.FILL
+                                    androidCanvas.drawRect(startX, startY, startX + blockW, startY + blockH, paint)
+
+                                    paint.color = android.graphics.Color.GRAY
+                                    paint.style = Paint.Style.STROKE
+                                    paint.strokeWidth = 2f
+                                    androidCanvas.drawRect(startX, startY, startX + blockW, startY + blockH, paint)
+                                }
+                                sX += blockCols
+                            }
+                            sY += blockRows
+                        }
+
+                        val composeBitmap = offscreenBitmap.asImageBitmap()
+
+                        // すべての準備が完了したら、メインスレッドに一括反映
+                        withContext(Dispatchers.Main) {
+                            puzzle = loadedPuzzle
+                            solvingBytes = loadedBytes
+                            precomputedBitmap = composeBitmap
+                            cellSizeState = dotSize
+                        }
+                    }
                 }
             }
         }
-        val currentPuzzle = puzzle      // スマートキャストすることで!!付けなくても大丈夫
 
-        if (currentPuzzle == null || solvingBytes == null) {
+        val currentPuzzle = puzzle
+        val currentBitmap = precomputedBitmap
+        val currentCellSize = cellSizeState
+
+        // 2. 準備完了するまで「1つのクルクル」を回り続けさせる
+        if (currentPuzzle == null || currentBitmap == null || currentCellSize == 0) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator() // クルクル回るローディング表示
-            }
-        } else if (currentPuzzle.blockSizeX.isEmpty() || currentPuzzle.blockSizeY.isEmpty()) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.fillMaxSize()
-            ) {
-                Text(text = stringResource(R.string.select_puzzle_title))
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(onClick = onBackToSelectPuzzle) {
-                    Text(text = stringResource(R.string.back_to_select))
-                }
+                CircularProgressIndicator()
             }
         } else {
-            // パズル盤面のレイアウト位置計算：盤面ドット数から正方形で表示するための単位を求める
-            val numBX = currentPuzzle.blockSizeX.size
-            val numBY = currentPuzzle.blockSizeY.size
             val numX = currentPuzzle.blockSizeX.sum()
             val numY = currentPuzzle.blockSizeY.sum()
-            val dotWidth = constraints.maxWidth / numX
-            val dotHeight = constraints.maxHeight / numY
-            val dotSize = minOf(dotWidth, dotHeight)
-            // 盤面全体の幅と高さ（dp 単位に変換）
-            val density = LocalDensity.current
-            val boardWidthDp = with(density) { (dotSize * numX).toDp() }
-            val boardHeightDp = with(density) { (dotSize * numY).toDp() }
+            val boardWidthDp = with(density) { (currentCellSize * numX).toDp() }
+            val boardHeightDp = with(density) { (currentCellSize * numY).toDp() }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                // リセットボタン（倍率が上がった時に元に戻せるようにすると便利です）
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Row {
                     AppButton(text = stringResource(R.string.back_to_select), onClick = onBackToSelectPuzzle)
                     if (scale != 1f || offset != Offset.Zero) {
@@ -566,25 +639,15 @@ fun BlockSelectionScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // ★ 2. ピンチ操作・パン操作を受け取る Box
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                // ピンチ操作で倍率変更（1倍〜5倍の範囲に制限）
-                                scale = (scale * zoom).coerceIn(1f, 5f)
-                                // ドラッグ移動
-                                offset += pan
-                            }
-                        },
+                        .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
                     Canvas(
                         modifier = Modifier
                             .size(boardWidthDp, boardHeightDp)
-                            // ★ 3. 拡大・移動を適用
                             .graphicsLayer(
                                 scaleX = scale,
                                 scaleY = scale,
@@ -592,19 +655,23 @@ fun BlockSelectionScreen(
                                 translationY = offset.y
                             )
                             .pointerInput(Unit) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    scale = (scale * zoom).coerceIn(1f, 5f)
+                                    offset += pan
+                                }
+                            }
+                            .pointerInput(Unit) {
                                 detectTapGestures(
                                     onTap = { tapOffset ->
-                                        // Composeの仕様上、graphicsLayerの拡大・移動が適用されていても
-                                        // tapOffset は自動的にローカル座標に逆変換されるため、
-                                        // タップ判定の計算式は変更不要です！
-                                        val dotCol = (tapOffset.x / dotSize).toInt()
-                                        val dotRow = (tapOffset.y / dotSize).toInt()
+                                        val dotCol = (tapOffset.x / currentCellSize).toInt()
+                                        val dotRow = (tapOffset.y / currentCellSize).toInt()
 
+                                        val numBX = currentPuzzle.blockSizeX.size
+                                        val numBY = currentPuzzle.blockSizeY.size
                                         var sX = 0
-                                        var eX: Int
                                         var bX = 0
                                         for (x in 0 until numBX) {
-                                            eX = sX + currentPuzzle.blockSizeX[x]
+                                            val eX = sX + currentPuzzle.blockSizeX[x]
                                             if (dotCol in sX until eX) {
                                                 bX = x
                                                 break
@@ -613,10 +680,9 @@ fun BlockSelectionScreen(
                                         }
 
                                         var sY = 0
-                                        var eY: Int
                                         var bY = 0
                                         for (y in 0 until numBY) {
-                                            eY = sY + currentPuzzle.blockSizeY[y]
+                                            val eY = sY + currentPuzzle.blockSizeY[y]
                                             if (dotRow in sY until eY) {
                                                 bY = y
                                                 break
@@ -630,66 +696,8 @@ fun BlockSelectionScreen(
                                 )
                             }
                     ) {
-                        var sY = 0
-                        val flagsSize = numBY * numBX
-                        for (y in 0 until numBY) {
-                            val blockRows = currentPuzzle.blockSizeY[y]
-                            var sX = 0
-                            for (x in 0 until numBX) {
-                                val blockCols = currentPuzzle.blockSizeX[x]
-                                val startX = (sX * dotSize).toFloat()
-                                val startY = (sY * dotSize).toFloat()
-                                val topLeft = Offset(startX, startY)
-                                val blockW = (currentPuzzle.blockSizeX[x] * dotSize).toFloat()
-                                val blockH = (currentPuzzle.blockSizeY[y] * dotSize).toFloat()
-                                val rectSize = Size(blockW, blockH)
-
-                                val blockIndex = y * numBX + x
-                                val isSolved = solvingBytes != null &&
-                                               solvingBytes!!.size > blockIndex &&
-                                               solvingBytes!![blockIndex] != 0.toByte()
-                                if (isSolved && solvingBytes != null) {
-                                    var pos = flagsSize
-                                    for (bY in 0 until y) {
-                                        val bySize = currentPuzzle.blockSizeY[bY]
-                                        for (bX in 0 until numBX) {
-                                            pos += bySize * currentPuzzle.blockSizeX[bX]
-                                        }
-                                    }
-                                    for (bX in 0 until x) {
-                                        pos += blockRows * currentPuzzle.blockSizeX[bX]
-                                    }
-                                    // ブロック内の全マスの描画
-                                    for (r in 0 until blockRows) {
-                                        for (c in 0 until blockCols) {
-                                            val dotVal = solvingBytes!![pos + r * blockCols + c].toInt()
-                                            val dotColor = if (dotVal == -1) Color.Black else Color.White
-                                            drawRect(
-                                                color = dotColor,
-                                                topLeft = Offset((sX + c) * dotSize.toFloat(), (sY + r) * dotSize.toFloat()),
-                                                size = Size(dotSize.toFloat(), dotSize.toFloat())
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    // 塗りつぶし（LightGray）
-                                    drawRect(
-                                        color = Color.LightGray,
-                                        topLeft = topLeft,
-                                        size = rectSize
-                                    )
-                                    // 枠線（Gray）
-                                    drawRect(
-                                        color = Color.Gray,
-                                        topLeft = topLeft,
-                                        size = rectSize,
-                                        style = Stroke(width = 2f)
-                                    )
-                                }
-                                sX += currentPuzzle.blockSizeX[x]
-                            }
-                            sY += currentPuzzle.blockSizeY[y]
-                        }
+                        // 3. UIスレッドでは生成済みの Bitmap を1発描画するだけなので、カクつきゼロで滑らか！
+                        drawImage(currentBitmap)
                     }
                 }
             }
